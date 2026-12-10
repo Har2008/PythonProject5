@@ -1,10 +1,22 @@
 
 import sqlite3
+import os
 from pathlib import Path
 
-# Store the database in the user's Windows AppData folder.
-# This keeps saves safe when the game is updated or moved.
-SAVE_FOLDER = Path.home() / "AppData" / "Local" / "SoundboardRNG"
+# Store saves separately for each player and operating system.
+if os.name == "nt":
+    SAVE_FOLDER = (
+        Path(os.environ.get("LOCALAPPDATA", Path.home()))
+        / "SoundboardRNG"
+    )
+else:
+    SAVE_FOLDER = (
+        Path.home()
+        / ".local"
+        / "share"
+        / "SoundboardRNG"
+    )
+
 SAVE_FOLDER.mkdir(parents=True, exist_ok=True)
 
 DATABASE_PATH = SAVE_FOLDER / "game_save.db"
