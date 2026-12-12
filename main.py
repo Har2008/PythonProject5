@@ -108,13 +108,13 @@ class GachaApp(QMainWindow):
         )
 
         # Rarities whose reveal animation and card sound are skipped in AUTO OPEN.
-        # Common, Rare, and Epic are enabled by default.
+        # Only Common is enabled by default.
         self.auto_skip_rarities = {
             rarity
             for rarity in ("Common", "Rare", "Epic", "Legendary")
             if load_progress(
                 f"auto_skip_{rarity}",
-                "True" if rarity in ("Common", "Rare", "Epic") else "False"
+                "True" if rarity == "Common" else "False"
             ) == "True"
         }
 
@@ -1051,9 +1051,9 @@ class GachaApp(QMainWindow):
         )
 
         subtitle = QLabel(
-            "Open the Opus Pack once to unlock rebirth."
+            "Open the Opus Pack to proceed."
             if tier == 5 else
-            "Choose carefully. Your choice is locked until rebirth."
+            "All packs below have equal chances.."
         )
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         subtitle.setStyleSheet(
@@ -1865,22 +1865,19 @@ class GachaApp(QMainWindow):
 
         if self.game_mode == "Journey":
 
-            if not self.journey_manager.is_pack_unlocked(
-                pack_id
-            ):
+            if not self.journey_manager.is_pack_unlocked(pack_id):
                 self.status_label.setText(
                     "This pack has not been unlocked yet."
                 )
                 return
+
             if self.journey_manager.get_selected_pack() != pack_id:
                 self.status_label.setText(
                     "You must use the pack you chose for this Journey."
                 )
                 return
 
-            if self.journey_manager.state.get(
-                "ready_for_rebirth", False
-            ):
+            if self.journey_manager.state.get("ready_for_rebirth", False):
                 self.status_label.setText(
                     "Claim your Major Opus before continuing."
                 )
@@ -1903,63 +1900,84 @@ class GachaApp(QMainWindow):
             self.auto_open_pack_id = None
             return
 
-        rarity_groups = {}
-
-        for card_id in pack["cards"]:
-
-            card = CARDS[card_id]
-
-            rarity_groups.setdefault(
-                card["rarity"],
-                []
-            ).append(card_id)
-
-        probabilities = pack["rarity_probabilities"]
-
-        eligible_rarities = [
-            rarity
-            for rarity, cards in rarity_groups.items()
-            if probabilities.get(rarity, 0) > 0
-        ]
-
-        if not eligible_rarities:
-
-            self.status_label.setText(
-                "This pack has no eligible cards."
-            )
-
-            return
-
-        weights = [
-            probabilities[rarity]
-            for rarity in eligible_rarities
-        ]
-
         revealed_cards = []
         obtained_card_ids = []
 
-        for _ in range(pack["cards_per_opening"]):
+        # OPUS PACK: give an unowned Major Opus if possible.
+        # If all six are already owned, give a random one.
+        if pack_id == "opus_pack":
 
-            chosen_rarity = random.choices(
-                eligible_rarities,
-                weights=weights,
-                k=1
-            )[0]
+            missing_opuses = [
+                card_id
+                for card_id in MAJOR_OPUS_IDS
+                if card_id in pack["cards"]
+                   and self.collection.get(card_id, 0) <= 0
+            ]
 
-            chosen_card_id = random.choice(
-                rarity_groups[chosen_rarity]
-            )
+            if missing_opuses:
+                chosen_card_id = random.choice(missing_opuses)
+            else:
+                chosen_card_id = random.choice(
+                    [
+                        card_id
+                        for card_id in MAJOR_OPUS_IDS
+                        if card_id in pack["cards"]
+                    ]
+                )
 
-            revealed_cards.append(
-                CARDS[chosen_card_id]
-            )
+            obtained_card_ids.append(chosen_card_id)
+            revealed_cards.append(CARDS[chosen_card_id])
 
-            obtained_card_ids.append(
-                chosen_card_id
-            )
+
+        # ALL OTHER PACKS: retain normal rarity probabilities.
+        else:
+
+            rarity_groups = {}
+
+            for card_id in pack["cards"]:
+                card = CARDS[card_id]
+
+                rarity_groups.setdefault(
+                    card["rarity"], []
+                ).append(card_id)
+
+            probabilities = pack["rarity_probabilities"]
+
+            eligible_rarities = [
+                rarity
+                for rarity, cards in rarity_groups.items()
+                if probabilities.get(rarity, 0) > 0
+            ]
+
+            if not eligible_rarities:
+                self.status_label.setText(
+                    "This pack has no eligible cards."
+                )
+                self.auto_open_pack_id = None
+                return
+
+            weights = [
+                probabilities[rarity]
+                for rarity in eligible_rarities
+            ]
+
+            for _ in range(pack["cards_per_opening"]):
+                chosen_rarity = random.choices(
+                    eligible_rarities,
+                    weights=weights,
+                    k=1
+                )[0]
+
+                chosen_card_id = random.choice(
+                    rarity_groups[chosen_rarity]
+                )
+
+                revealed_cards.append(CARDS[chosen_card_id])
+                obtained_card_ids.append(chosen_card_id)
 
         # Record Journey progress before updating the lifetime collection.
         if self.game_mode == "Journey":
+
             result = self.journey_manager.record_pack_opened(
                 pack_id,
                 obtained_card_ids
@@ -1969,11 +1987,10 @@ class GachaApp(QMainWindow):
                 self.status_label.setText(result["error"])
                 return
 
-        # Duplicates are recorded in the collection but never compensate
-        # the player with Nekudot.
+        # Record obtained cards in the collection.
         for card_id in obtained_card_ids:
             self.collection[card_id] = (
-                self.collection.get(card_id, 0) + 1
+                    self.collection.get(card_id, 0) + 1
             )
 
         # Only Free Play spends Nekudot. Journey packs are unlimited.
@@ -1985,6 +2002,7 @@ class GachaApp(QMainWindow):
         self.update_balance()
         self.refresh_collection()
         self.refresh_pack_shop()
+
         if self.game_mode == "Journey":
             self.update_journey_opus_indicators()
 
@@ -1998,7 +2016,6 @@ class GachaApp(QMainWindow):
             )
 
         if self.game_mode == "Journey":
-
             self.refresh_journey_quests()
             self.update_journey_pack_display()
             self.refresh_journey_status()
@@ -2009,6 +2026,8 @@ class GachaApp(QMainWindow):
             pack.get("artwork"),
             fast_open=fast_open
         )
+
+
 
     # --------------------------------------------------
     # CARD REVEAL ANIMATIONS
