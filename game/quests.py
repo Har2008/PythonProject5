@@ -480,14 +480,7 @@ QUESTS = {
             "reward": 500
         },
 
-        {
-            "id": "t4_unique_15",
-            "name": "The Final Collection",
-            "description": "Obtain 15 different cards.",
-            "type": "unique_cards_obtained",
-            "target": 15,
-            "reward": 400
-        },
+
 
 
         {
