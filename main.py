@@ -43,11 +43,15 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QEasingCurve,
     QParallelAnimationGroup,
-    QUrl
+    QUrl,
+    QPoint
 )
 
 from PySide6.QtGui import QPixmap
 from PySide6.QtMultimedia import QSoundEffect
+
+
+OPUS_SUSPENSE_SOUND = "assets/sounds/GuardianSuspense.wav"  # Set to an audio file path when you choose a suspense sound.
 
 
 RARITY_SOUND_LIMITS = {
@@ -102,6 +106,17 @@ class GachaApp(QMainWindow):
         self.dark_mode = (
             load_progress("dark_mode", "True") == "True"
         )
+
+        # Rarities whose reveal animation and card sound are skipped in AUTO OPEN.
+        # Common, Rare, and Epic are enabled by default.
+        self.auto_skip_rarities = {
+            rarity
+            for rarity in ("Common", "Rare", "Epic", "Legendary")
+            if load_progress(
+                f"auto_skip_{rarity}",
+                "True" if rarity in ("Common", "Rare", "Epic") else "False"
+            ) == "True"
+        }
 
         self.game_mode = load_progress("game_mode", "")
 
@@ -747,6 +762,44 @@ class GachaApp(QMainWindow):
             layout.addWidget(dark_button)
             layout.addSpacing(20)
 
+            auto_open_title = QLabel("AUTO OPEN — SKIP RARITY EFFECTS")
+            auto_open_title.setStyleSheet(
+                "font-size: 20px; font-weight: 700;"
+            )
+            layout.addWidget(auto_open_title)
+
+            auto_open_description = QLabel(
+                "Checked rarities will appear immediately during AUTO OPEN, "
+                "without their reveal animation or card sound. "
+                "Manual pack openings are not affected."
+            )
+            auto_open_description.setWordWrap(True)
+            auto_open_description.setStyleSheet(
+                "color: #999999; font-size: 13px;"
+            )
+            layout.addWidget(auto_open_description)
+
+            self.auto_skip_buttons = {}
+            for rarity in ("Common", "Rare", "Epic", "Legendary"):
+                skip_button = QPushButton()
+                skip_button.setCheckable(True)
+                skip_button.setChecked(
+                    rarity in self.auto_skip_rarities
+                )
+                skip_button.setMinimumWidth(260)
+                self.update_auto_skip_button_text(skip_button, rarity)
+                skip_button.toggled.connect(
+                    lambda checked, current_rarity=rarity,
+                    current_button=skip_button:
+                    self.set_auto_skip_rarity(
+                        current_rarity, checked, current_button
+                    )
+                )
+                layout.addWidget(skip_button)
+                self.auto_skip_buttons[rarity] = skip_button
+
+            layout.addSpacing(20)
+
             journey_title = QLabel("Journey Settings")
             journey_title.setStyleSheet(
                 "font-size: 20px; font-weight: 700;"
@@ -785,6 +838,31 @@ class GachaApp(QMainWindow):
             layout.addStretch()
 
         return page
+
+    def update_auto_skip_button_text(self, button, rarity):
+        enabled = button.isChecked()
+        state_text = "ON — SKIP" if enabled else "OFF — PLAY"
+        button.setText(f"{rarity.upper()}: {state_text}")
+
+        color = RARITY_COLORS.get(rarity, "#999999")
+        if enabled:
+            button.setStyleSheet(
+                f"QPushButton {{ border: 2px solid {color}; "
+                "font-weight: 800; }}"
+            )
+        else:
+            button.setStyleSheet("font-weight: 600;")
+
+    def set_auto_skip_rarity(self, rarity, checked, button=None):
+        if checked:
+            self.auto_skip_rarities.add(rarity)
+        else:
+            self.auto_skip_rarities.discard(rarity)
+
+        save_progress(f"auto_skip_{rarity}", str(bool(checked)))
+
+        if button is not None:
+            self.update_auto_skip_button_text(button, rarity)
 
     # --------------------------------------------------
     # JOURNEY SCREEN
@@ -1248,8 +1326,8 @@ class GachaApp(QMainWindow):
 
             self.journey_artwork.setPixmap(
                 pixmap.scaled(
-                    220,
-                    280,
+                    self.journey_artwork.width(),
+                    self.journey_artwork.height(),
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation
                 )
@@ -1755,6 +1833,20 @@ class GachaApp(QMainWindow):
 
         return False
 
+    def refresh_pack_shop(self):
+        """Rebuild Pack Shop card lists so newly discovered names appear immediately."""
+        if self.pages.count() <= 1:
+            return
+
+        old_page = self.pages.widget(1)
+        if old_page is None:
+            return
+
+        new_page = self.create_page("Pack Shop")
+        self.pages.removeWidget(old_page)
+        old_page.deleteLater()
+        self.pages.insertWidget(1, new_page)
+
     # --------------------------------------------------
     # PACK OPENING
     # --------------------------------------------------
@@ -1892,6 +1984,7 @@ class GachaApp(QMainWindow):
         save_collection(self.collection)
         self.update_balance()
         self.refresh_collection()
+        self.refresh_pack_shop()
         if self.game_mode == "Journey":
             self.update_journey_opus_indicators()
 
@@ -1913,6 +2006,7 @@ class GachaApp(QMainWindow):
         self.show_revealed_cards(
             revealed_cards,
             pack["name"],
+            pack.get("artwork"),
             fast_open=fast_open
         )
 
@@ -1920,139 +2014,171 @@ class GachaApp(QMainWindow):
     # CARD REVEAL ANIMATIONS
     # --------------------------------------------------
 
-    def show_revealed_cards(self, cards, pack_name, fast_open=False):
+    def show_revealed_cards(self, cards, pack_name, pack_artwork=None, fast_open=False):
 
         self._reveal_generation += 1
         generation = self._reveal_generation
-
         self.card_sound.stop()
 
         for animation in self._reveal_animations:
             animation.stop()
-
         self._reveal_animations.clear()
         self.clear_layout(self.reveal_layout)
 
-        title = QLabel(pack_name)
-        title.setStyleSheet(
-            "font-size: 30px; font-weight: 700;"
-        )
+        # Pack artwork and name are centred above the cards.
+        header = QVBoxLayout()
+        header.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        header.setSpacing(7)
 
-        self.reveal_layout.addWidget(title)
+        artwork = self.create_pack_artwork(
+            {"artwork": pack_artwork}, width=125, height=155
+        )
+        header.addWidget(artwork, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        title = QLabel(pack_name)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        title.setStyleSheet(
+            "font-size: 25px; font-weight: 900; letter-spacing: 1px;"
+        )
+        header.addWidget(title)
+        self.reveal_layout.addLayout(header)
 
         self.reveal_hint = QLabel("Shipping it ...")
+        self.reveal_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.reveal_hint.setStyleSheet(
-            "color: #999999; font-size: 13px;"
+            "color: #999999; font-size: 13px; font-weight: 600;"
         )
-
         self.reveal_layout.addWidget(self.reveal_hint)
 
         grid = QGridLayout()
-        grid.setSpacing(12)
-        grid.setContentsMargins(0, 0, 0, 0)
-
+        grid.setSpacing(14)
+        grid.setContentsMargins(4, 4, 4, 4)
         for column in range(len(cards)):
             grid.setColumnStretch(column, 1)
 
         animation_settings = {
-            "Common": {
-                "duration": 350,
-                "pause": 180,
-                "effect": "fade",
-            },
-            "Rare": {
-                "duration": 500,
-                "pause": 220,
-                "effect": "fade",
-            },
-            "Epic": {
-                "duration": 750,
-                "pause": 350,
-                "effect": "pulse",
-            },
-            "Legendary": {
-                "duration": 1000,
-                "pause": 450,
-                "effect": "flash",
-            },
-            "Opus": {
-                "duration": 1300,
-                "pause": 600,
-                "effect": "burst",
-            },
+            "Common": {"duration": 350, "pause": 180, "effect": "fade"},
+            "Rare": {"duration": 500, "pause": 220, "effect": "fade"},
+            "Epic": {"duration": 850, "pause": 400, "effect": "pulse"},
+            "Legendary": {"duration": 1250, "pause": 550, "effect": "flash"},
+            "Opus": {"duration": 1750, "pause": 850, "effect": "burst"},
+        }
+        card_surfaces = {
+            "Common": ("#292929", "#202020"),
+            "Rare": ("#172B43", "#202020"),
+            "Epic": ("#38204F", "#21182F"),
+            "Legendary": ("#554018", "#2B2112"),
+            "Opus": ("#542044", "#25142D"),
         }
 
         reveal_items = []
-
         for index, card in enumerate(cards):
-
             rarity_name = card["rarity"]
+            border_color = RARITY_COLORS.get(rarity_name, "#777777")
+            surface_top, surface_bottom = card_surfaces.get(
+                rarity_name, card_surfaces["Common"]
+            )
+
+            card_name = card["name"]
+            name_line_count = max(1, (len(card_name) + 17) // 18)
+            card_height = max(230, 190 + (name_line_count - 1) * 28)
 
             card_frame = QFrame()
             card_frame.setObjectName("revealedCard")
-            card_frame.setMinimumSize(0, 0)
+            card_frame.setMinimumSize(170, 0)
             card_frame.setMaximumHeight(0)
-
             card_frame.setSizePolicy(
                 QSizePolicy.Policy.Expanding,
                 QSizePolicy.Policy.Fixed
             )
 
             card_layout = QVBoxLayout(card_frame)
-            card_layout.setContentsMargins(16, 20, 16, 20)
+            card_layout.setContentsMargins(16, 18, 16, 18)
             card_layout.setSpacing(12)
 
-            card_number = QLabel(f"CARD {index + 1:02d}")
-            card_number.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            card_number.setStyleSheet(
-                "font-size: 11px; color: #999999;"
-            )
+            rarity = QLabel(f"✦  {rarity_name.upper()}  ✦")
+            rarity.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            rarity.setStyleSheet(f"""
+                QLabel {{
+                    color: {border_color};
+                    font-size: 12px;
+                    font-weight: 900;
+                    letter-spacing: 2px;
+                    padding: 7px 10px;
+                    background-color: rgba(0, 0, 0, 45);
+                    border: 1px solid {border_color};
+                    border-radius: 8px;
+                }}
+            """)
 
-            name = QLabel(card["name"])
+            display_name = card_name
+            if " " not in display_name and len(display_name) > 18:
+                display_name = "\n".join(
+                    display_name[i:i + 18]
+                    for i in range(0, len(display_name), 18)
+                )
+
+            name = QLabel(display_name)
             name.setAlignment(Qt.AlignmentFlag.AlignCenter)
             name.setWordWrap(True)
-            name.setStyleSheet(
-                "font-size: 20px; font-weight: 700;"
-            )
+            name.setToolTip(card_name)
 
-            rarity = QLabel(rarity_name.upper())
-            rarity.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            if len(card_name) <= 14:
+                font_size = 18
+            elif len(card_name) <= 20:
+                font_size = 15
+            elif len(card_name) <= 30:
+                font_size = 13
+            elif len(card_name) <= 40:
+                font_size = 11
+            else:
+                font_size = 10
 
-            rarity.setStyleSheet(
-                f"""
-                color: {RARITY_COLORS.get(rarity_name, "#999999")};
-                font-size: 13px;
-                font-weight: 700;
-                """
-            )
+            name.setMinimumHeight(name_line_count * (font_size + 5))
 
-            card_layout.addStretch()
-            card_layout.addWidget(card_number)
-            card_layout.addStretch()
-            card_layout.addWidget(name)
-            card_layout.addWidget(rarity)
-            card_layout.addStretch()
-
-            border_color = RARITY_COLORS.get(
-                rarity_name,
-                "#777777"
-            )
-
-            card_frame.setStyleSheet(
-                f"""
-                QFrame#revealedCard {{
-                    border: 2px solid {border_color};
-                    border-radius: 12px;
-                    background-color: palette(base);
+            name.setStyleSheet(f"""
+                QLabel {{
+                    color: {"#FFFFFF" if self.dark_mode else "#171717"};
+                    font-size: {font_size}px;
+                    font-weight: 900;
+                    padding: 8px 2px;
                 }}
-                """
+            """)
+
+            card_number = QLabel(f"CARD  {index + 1:02d}")
+            card_number.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            card_number.setStyleSheet(
+                "font-size: 10px; color: rgba(180,180,180,190);"
+                "font-weight: 700; letter-spacing: 2px;"
             )
+
+            card_layout.addWidget(rarity)
+            card_layout.addStretch(1)
+            card_layout.addWidget(name)
+            card_layout.addStretch(1)
+            card_layout.addWidget(card_number)
+
+            border_width = {
+                "Common": 1, "Rare": 2, "Epic": 2,
+                "Legendary": 3, "Opus": 4,
+            }.get(rarity_name, 1)
+
+            card_frame.setStyleSheet(f"""
+                QFrame#revealedCard {{
+                    border: {border_width}px solid {border_color};
+                    border-radius: 16px;
+                    background-color: {surface_top};
+                    background: qlineargradient(
+                        x1: 0, y1: 0, x2: 0, y2: 1,
+                        stop: 0 {surface_top},
+                        stop: 1 {surface_bottom}
+                    );
+                }}
+            """)
 
             grid.addWidget(card_frame, 0, index)
-
             opacity_effect = QGraphicsOpacityEffect(card_frame)
             opacity_effect.setOpacity(0.0)
-
             card_frame.setGraphicsEffect(opacity_effect)
             card_frame.setVisible(False)
 
@@ -2061,53 +2187,55 @@ class GachaApp(QMainWindow):
                 "effect": opacity_effect,
                 "rarity": rarity_name,
                 "card": card,
+                "card_height": card_height,
+                "name_label": name,
+                "rarity_label": rarity,
                 "settings": animation_settings.get(
-                    rarity_name,
-                    animation_settings["Common"]
-                )
+                    rarity_name, animation_settings["Common"]
+                ),
+                "opus_revealed": False,
             })
 
-        self.reveal_layout.addLayout(grid)
+        cards_container = QWidget()
+        cards_container.setLayout(grid)
+        self.reveal_layout.addWidget(
+            cards_container,
+            alignment=Qt.AlignmentFlag.AlignHCenter
+        )
 
         if self.auto_open_pack_id:
             auto_status = QLabel("AUTO OPEN ACTIVE · Close Pack to stop")
             auto_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
             auto_status.setStyleSheet(
-                "font-size: 13px; font-weight: 700; color: #22c55e;"
+                "font-size: 13px; font-weight: 800; color: #22c55e;"
             )
             self.reveal_layout.addWidget(auto_status)
 
-        # Keep the Close Pack control anchored at the bottom of the screen.
-        # The stretch goes BEFORE the button so card reveal animations cannot
-        # push the button up and down as the cards expand.
         self.reveal_layout.addStretch()
 
         close_button = QPushButton("CLOSE PACK")
-        close_button.setMinimumSize(1500, 350)
+        close_button.setMinimumSize(150, 54)
         close_button.setStyleSheet("""
             QPushButton {
-                font-size: 22px;
-                font-weight: 800;
-                padding: 14px 32px;
-                border-radius: 14px;
+                font-size: 17px;
+                font-weight: 900;
+                padding: 12px 30px;
+                border-radius: 12px;
             }
             QPushButton:hover {
                 border: 2px solid #ffffff;
             }
         """)
         close_button.clicked.connect(self.close_reveal)
-
         self.reveal_layout.addWidget(
             close_button,
             alignment=Qt.AlignmentFlag.AlignHCenter
         )
 
         self.pages.setCurrentWidget(self.reveal_page)
-
         self._fast_open_active = fast_open
         self._reveal_queue = reveal_items
         self._reveal_index = 0
-
         self._active_reveal_generation = generation
         self._active_animation_done = True
         self._active_sound_done = True
@@ -2118,15 +2246,15 @@ class GachaApp(QMainWindow):
             self.card_sound.stop()
             for item in self._reveal_queue:
                 item["frame"].setVisible(True)
-                item["frame"].setMaximumHeight(230)
+                item["frame"].setMaximumHeight(item["card_height"])
                 item["effect"].setOpacity(1.0)
             self._reveal_index = len(self._reveal_queue)
             self._finish_reveal(generation)
         else:
             QTimer.singleShot(
-                250,
-                lambda: self._reveal_next_card(generation)
+                250, lambda: self._reveal_next_card(generation)
             )
+
 
     def _reveal_next_card(self, generation):
 
@@ -2147,18 +2275,16 @@ class GachaApp(QMainWindow):
 
         self.card_sound.stop()
 
-        # AUTO OPEN: Common, Rare, and Epic cards skip their
-        # animation and sound so the next card appears quickly.
-        # Legendary and Opus cards still use their normal reveals.
+        # AUTO OPEN uses the player's saved per-rarity skip settings.
         if (
                 self.auto_open_pack_id
-                and item["rarity"] in ("Common", "Rare", "Epic")
+                and item["rarity"] in self.auto_skip_rarities
         ):
             frame = item["frame"]
             effect = item["effect"]
 
             frame.setVisible(True)
-            frame.setMaximumHeight(230)
+            frame.setMaximumHeight(item["card_height"])
             effect.setOpacity(1.0)
 
             self._active_animation_done = True
@@ -2172,19 +2298,17 @@ class GachaApp(QMainWindow):
             )
             return
 
-        # Normal reveal for manual opening, Legendary, and Opus cards.
+        # An Opus first appears as an unidentified blank card for two seconds.
+        if item["rarity"] == "Opus" and not item.get("opus_revealed", False):
+            self._start_opus_blank_card(item, generation)
+            return
+
+        # Normal reveal for manual opening and non-skipped rarities.
         sound_path = item["card"].get("sound")
 
         if sound_path:
 
-            project_folder = os.path.dirname(
-                os.path.abspath(__file__)
-            )
-
-            full_sound_path = os.path.join(
-                project_folder,
-                sound_path
-            )
+            full_sound_path = resource_path(sound_path)
 
             if os.path.exists(full_sound_path):
 
@@ -2210,6 +2334,65 @@ class GachaApp(QMainWindow):
 
         self._start_card_reveal(item, generation)
         self._try_advance_reveal()
+
+    def _start_opus_blank_card(self, item, generation):
+        """Show a blank Opus card for two seconds before revealing its identity."""
+        frame = item["frame"]
+        frame.setVisible(True)
+        frame.setMaximumHeight(item["card_height"])
+        item["effect"].setOpacity(1.0)
+
+        item["name_label"].setText("")
+        item["rarity_label"].setText("")
+        item["name_label"].setVisible(False)
+        item["rarity_label"].setVisible(False)
+
+        self.reveal_hint.setText("✦  THE OPUS IS WAITING  ✦")
+        self.reveal_hint.setStyleSheet(
+            "color: #FF8BD1; font-size: 20px; font-weight: 1000;"
+            "letter-spacing: 2px;"
+        )
+        self._active_animation_done = True
+        self._active_sound_done = True
+
+        # Change OPUS_SUSPENSE_SOUND near the top of this file when ready.
+        suspense_sound = OPUS_SUSPENSE_SOUND
+        if suspense_sound:
+            suspense_path = resource_path(suspense_sound)
+            if os.path.exists(suspense_path):
+                self.card_sound.stop()
+                self.card_sound.setSource(QUrl.fromLocalFile(suspense_path))
+                self.card_sound.play()
+            else:
+                print(f"Opus suspense sound not found: {suspense_path}")
+
+        QTimer.singleShot(
+            2000,
+            lambda current_item=item, current_generation=generation:
+            self._reveal_opus_identity(current_item, current_generation)
+        )
+
+    def _reveal_opus_identity(self, item, generation):
+        if generation != self._reveal_generation:
+            return
+        if self._reveal_index >= len(self._reveal_queue):
+            return
+        if self._reveal_queue[self._reveal_index] is not item:
+            return
+
+        item["name_label"].setText(item["card"]["name"])
+        item["rarity_label"].setText("✦  OPUS  ✦")
+        item["name_label"].setVisible(True)
+        item["rarity_label"].setVisible(True)
+        item["opus_revealed"] = True
+
+        self.reveal_hint.setText("✦✦✦  AN OPUS HAS APPEARED  ✦✦✦")
+        self.reveal_hint.setStyleSheet(
+            "color: #FF8BD1; font-size: 21px; font-weight: 1000;"
+        )
+
+        # This starts the real card's sound and its full Opus reveal effect.
+        self._reveal_next_card(generation)
 
     def _start_active_card_sound(self, generation):
 
@@ -2335,6 +2518,24 @@ class GachaApp(QMainWindow):
         duration = settings["duration"]
         effect_type = settings["effect"]
 
+        # Announce the bigger pulls in the reveal header.
+        if rarity == "Epic":
+            self.reveal_hint.setText("✦ EPIC PULL! ✦")
+            self.reveal_hint.setStyleSheet(
+                "color: #B783FF; font-size: 16px; font-weight: 900;"
+            )
+        elif rarity == "Legendary":
+            self.reveal_hint.setText("✦✦ LEGENDARY PULL! ✦✦")
+            self.reveal_hint.setStyleSheet(
+                "color: #FFD166; font-size: 19px; font-weight: 900;"
+            )
+        elif rarity == "Opus":
+            self.reveal_hint.setText("✦✦✦  AN OPUS HAS APPEARED  ✦✦✦")
+            self.reveal_hint.setStyleSheet(
+                "color: #FF8BD1; font-size: 21px; font-weight: 1000;"
+            )
+            self._shake_for_opus()
+
         frame.setMaximumHeight(0)
         frame.setVisible(True)
 
@@ -2343,11 +2544,9 @@ class GachaApp(QMainWindow):
             b"maximumHeight",
             self
         )
-
         height_animation.setDuration(duration)
         height_animation.setStartValue(0)
-        height_animation.setEndValue(230)
-
+        height_animation.setEndValue(item["card_height"])
         height_animation.setEasingCurve(
             QEasingCurve.Type.OutBack
             if rarity in ["Epic", "Legendary", "Opus"]
@@ -2359,51 +2558,68 @@ class GachaApp(QMainWindow):
             b"opacity",
             self
         )
-
         opacity_animation.setDuration(duration)
         opacity_animation.setStartValue(0.0)
         opacity_animation.setEndValue(1.0)
-
-        opacity_animation.setEasingCurve(
-            QEasingCurve.Type.OutCubic
-        )
+        opacity_animation.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         if effect_type == "pulse":
-
-            opacity_animation.setKeyValueAt(0.65, 0.55)
-            opacity_animation.setKeyValueAt(0.82, 1.0)
+            # Small, quick purple pulse.
+            opacity_animation.setKeyValueAt(0.55, 0.72)
+            opacity_animation.setKeyValueAt(0.78, 1.0)
 
         elif effect_type == "flash":
-
-            opacity_animation.setKeyValueAt(0.35, 1.0)
-            opacity_animation.setKeyValueAt(0.48, 0.15)
-            opacity_animation.setKeyValueAt(0.65, 1.0)
-            opacity_animation.setKeyValueAt(0.82, 0.65)
+            # Stronger gold flashes, without hiding the card for too long.
+            opacity_animation.setKeyValueAt(0.22, 1.0)
+            opacity_animation.setKeyValueAt(0.34, 0.35)
+            opacity_animation.setKeyValueAt(0.48, 1.0)
+            opacity_animation.setKeyValueAt(0.62, 0.55)
+            opacity_animation.setKeyValueAt(0.78, 1.0)
 
         elif effect_type == "burst":
-
-            opacity_animation.setKeyValueAt(0.20, 1.0)
-            opacity_animation.setKeyValueAt(0.32, 0.10)
-            opacity_animation.setKeyValueAt(0.48, 1.0)
-            opacity_animation.setKeyValueAt(0.60, 0.12)
-            opacity_animation.setKeyValueAt(0.76, 1.0)
-            opacity_animation.setKeyValueAt(0.90, 0.75)
+            # Dramatic Opus reveal with several bright flashes.
+            opacity_animation.setKeyValueAt(0.12, 1.0)
+            opacity_animation.setKeyValueAt(0.24, 0.18)
+            opacity_animation.setKeyValueAt(0.38, 1.0)
+            opacity_animation.setKeyValueAt(0.52, 0.22)
+            opacity_animation.setKeyValueAt(0.68, 1.0)
+            opacity_animation.setKeyValueAt(0.84, 0.55)
+            opacity_animation.setKeyValueAt(1.0, 1.0)
 
         animation_group = QParallelAnimationGroup(self)
-
         animation_group.addAnimation(height_animation)
         animation_group.addAnimation(opacity_animation)
-
         self._reveal_animations.append(animation_group)
 
         animation_group.finished.connect(
             lambda current_generation=generation:
-            self._on_reveal_animation_finished(
-                current_generation
-            )
+            self._on_reveal_animation_finished(current_generation)
         )
 
         animation_group.start()
+
+    def _shake_for_opus(self):
+        """Briefly shake the game window when an Opus is revealed."""
+        original_position = self.pos()
+
+        if getattr(self, "_opus_shake_animation", None) is not None:
+            self._opus_shake_animation.stop()
+
+        shake = QPropertyAnimation(self, b"pos", self)
+        shake.setDuration(620)
+        shake.setStartValue(original_position)
+        shake.setKeyValueAt(0.10, original_position + QPoint(-9, 2))
+        shake.setKeyValueAt(0.20, original_position + QPoint(9, -2))
+        shake.setKeyValueAt(0.32, original_position + QPoint(-12, 1))
+        shake.setKeyValueAt(0.44, original_position + QPoint(12, -1))
+        shake.setKeyValueAt(0.56, original_position + QPoint(-7, 2))
+        shake.setKeyValueAt(0.68, original_position + QPoint(7, -2))
+        shake.setKeyValueAt(0.82, original_position + QPoint(-3, 1))
+        shake.setEndValue(original_position)
+        shake.setEasingCurve(QEasingCurve.Type.OutCubic)
+
+        self._opus_shake_animation = shake
+        shake.start()
 
     def _finish_reveal(self, generation):
 
@@ -2496,27 +2712,29 @@ class GachaApp(QMainWindow):
 
         title = QLabel("My Collection")
         title.setStyleSheet(
-            "font-size: 30px; font-weight: 700;"
+            "font-size: 30px; font-weight: 900; letter-spacing: 1px;"
         )
-
         self.collection_layout.addWidget(title)
 
         total_unique = len(self.collection)
-
-        total_obtained = sum(
-            self.collection.values()
-        )
+        total_obtained = sum(self.collection.values())
 
         stats = QLabel(
             f"{total_unique} Unique Cards  ·  "
             f"{total_obtained} Total Cards Obtained"
         )
-
         stats.setStyleSheet(
-            "color: #999999; font-size: 13px;"
+            "color: #999999; font-size: 13px; font-weight: 600;"
         )
-
         self.collection_layout.addWidget(stats)
+
+        collection_surfaces = {
+            "Common": ("#303030", "#222222"),
+            "Rare": ("#1D3855", "#172638"),
+            "Epic": ("#43265D", "#281A38"),
+            "Legendary": ("#5A451D", "#302310"),
+            "Opus": ("#612747", "#32172F"),
+        }
 
         for pack_id, pack in PACKS.items():
 
@@ -2531,14 +2749,10 @@ class GachaApp(QMainWindow):
 
             header = QHBoxLayout()
 
-            pack_name = QLabel(
-                pack["name"] if pack_unlocked else "???"
-            )
-
+            pack_name = QLabel(pack["name"] if pack_unlocked else "???")
             pack_name.setStyleSheet(
-                "font-size: 19px; font-weight: 800;"
+                "font-size: 19px; font-weight: 900;"
             )
-
             header.addWidget(pack_name)
             header.addStretch()
 
@@ -2547,113 +2761,141 @@ class GachaApp(QMainWindow):
                 for card_id in pack["cards"]
                 if self.collection.get(card_id, 0) > 0
             )
-
             total_cards = len(pack["cards"])
 
             pack_stats = QLabel(
                 f"{discovered_count}/{total_cards} Discovered"
             )
-
             pack_stats.setStyleSheet(
-                "color: #999999; font-size: 12px;"
+                "color: #999999; font-size: 12px; font-weight: 700;"
             )
-
             header.addWidget(pack_stats)
             section_layout.addLayout(header)
 
             card_scroll = QScrollArea()
             card_scroll.setWidgetResizable(True)
             card_scroll.setFrameShape(QFrame.Shape.NoFrame)
-
             card_scroll.setHorizontalScrollBarPolicy(
                 Qt.ScrollBarPolicy.ScrollBarAsNeeded
             )
-
             card_scroll.setVerticalScrollBarPolicy(
                 Qt.ScrollBarPolicy.ScrollBarAlwaysOff
             )
+            # Give this pack's card row enough vertical room for its longest name.
+            longest_name = max(
+                (
+                    len(CARDS[card_id]["name"])
+                    if self.collection.get(card_id, 0) > 0 else 3
+                )
+                for card_id in pack["cards"]
+            )
+            estimated_lines = max(1, (longest_name + 15) // 16)
+            pack_card_height = max(170, 150 + (estimated_lines - 1) * 22)
 
-            card_scroll.setFixedHeight(190)
+            card_scroll.setFixedHeight(pack_card_height + 26)
 
             card_content = QWidget()
             card_row = QHBoxLayout(card_content)
-
-            card_row.setContentsMargins(2, 4, 2, 4)
-            card_row.setSpacing(12)
+            card_row.setContentsMargins(3, 5, 3, 7)
+            card_row.setSpacing(13)
 
             for card_id in pack["cards"]:
 
                 card = CARDS[card_id]
-
-                obtained_count = self.collection.get(
-                    card_id,
-                    0
-                )
-
+                obtained_count = self.collection.get(card_id, 0)
                 discovered = obtained_count > 0
+                rarity_name = card["rarity"]
+
+                border_color = RARITY_COLORS.get(
+                    rarity_name, "#777777"
+                )
+                surface_top, surface_bottom = collection_surfaces.get(
+                    rarity_name, collection_surfaces["Common"]
+                )
 
                 card_frame = QFrame()
                 card_frame.setObjectName("collectionCard")
-                card_frame.setFixedSize(155, 160)
+                card_frame.setFixedSize(180, pack_card_height)
 
                 card_layout = QVBoxLayout(card_frame)
-                card_layout.setContentsMargins(10, 12, 10, 12)
-                card_layout.setSpacing(8)
-
-                name = QLabel(
-                    card["name"] if discovered else "???"
-                )
-
-                name.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                name.setWordWrap(True)
-                name.setStyleSheet(
-                    "font-size: 14px; font-weight: 700;"
-                )
-
-                card_layout.addStretch()
-                card_layout.addWidget(name)
-
-                rarity_name = card["rarity"]
+                card_layout.setContentsMargins(9, 11, 9, 11)
+                card_layout.setSpacing(7)
 
                 rarity = QLabel(rarity_name.upper())
                 rarity.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-                rarity.setStyleSheet(
-                    f"""
-                    color: {RARITY_COLORS.get(rarity_name, "#999999")};
-                    font-weight: 800;
-                    font-size: 11px;
-                    """
-                )
-
+                rarity.setStyleSheet(f"""
+                    color: {border_color};
+                    font-size: 10px;
+                    font-weight: 900;
+                    letter-spacing: 1px;
+                """)
                 card_layout.addWidget(rarity)
 
-                obtained = QLabel(
-                    f"Obtained: {obtained_count}"
-                    if discovered else "Not discovered"
-                )
+                card_name = card["name"] if discovered else "???"
 
+                # Break very long unspaced names into readable lines.
+                display_name = card_name
+                if " " not in display_name and len(display_name) > 16:
+                    display_name = "\n".join(
+                        display_name[i:i + 16]
+                        for i in range(0, len(display_name), 16)
+                    )
+
+                name = QLabel(display_name)
+                name.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                name.setWordWrap(True)
+                name.setToolTip(card_name)
+
+                if len(card_name) <= 18:
+                    font_size = 14
+                elif len(card_name) <= 28:
+                    font_size = 12
+                elif len(card_name) <= 40:
+                    font_size = 10
+                else:
+                    font_size = 9
+
+                name.setStyleSheet(f"""
+                    color: #FFFFFF;
+                    font-size: {font_size}px;
+                    font-weight: 900;
+                    padding: 4px 2px;
+                """)
+                card_layout.addStretch(1)
+                card_layout.addWidget(name)
+                card_layout.addStretch(1)
+
+                obtained = QLabel(
+                    f"OBTAINED  ×{obtained_count}"
+                    if discovered else "NOT DISCOVERED"
+                )
                 obtained.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 obtained.setStyleSheet(
-                    "color: #999999; font-size: 10px;"
+                    "color: #D0D0D0; font-size: 9px; font-weight: 800;"
+                    "letter-spacing: 1px;"
                 )
-
                 card_layout.addWidget(obtained)
-                card_layout.addStretch()
 
-                card_frame.setStyleSheet("""
-                    QFrame#collectionCard {
-                        border: 1px solid #777777;
-                        border-radius: 10px;
-                        background-color: palette(base);
-                    }
+                card_frame.setStyleSheet(f"""
+                    QFrame#collectionCard {{
+                        border: 2px solid {border_color};
+                        border-radius: 13px;
+                        background-color: {surface_top};
+                        background: qlineargradient(
+                            x1: 0, y1: 0, x2: 0, y2: 1,
+                            stop: 0 {surface_top},
+                            stop: 1 {surface_bottom}
+                        );
+                    }}
+                    QFrame#collectionCard:hover {{
+                        border: 3px solid {border_color};
+                    }}
                 """)
 
                 card_row.addWidget(card_frame)
 
             card_row.addStretch()
             card_scroll.setWidget(card_content)
-
             section_layout.addWidget(card_scroll)
 
             pack_section.setStyleSheet("""
@@ -2663,7 +2905,6 @@ class GachaApp(QMainWindow):
                     background-color: palette(alternate-base);
                 }
             """)
-
             self.collection_layout.addWidget(pack_section)
 
         self.collection_layout.addStretch()
@@ -2799,13 +3040,13 @@ class GachaApp(QMainWindow):
     # PACK ARTWORK PLACEHOLDERS
     # --------------------------------------------------
 
-    def create_pack_artwork(self, pack):
+    def create_pack_artwork(self, pack, width=220, height=280):
 
         artwork = QLabel()
         artwork.setObjectName("packArtwork")
 
         artwork.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        artwork.setFixedSize(220, 280)
+        artwork.setFixedSize(width, height)
 
         artwork_path = pack.get("artwork")
 
@@ -2818,8 +3059,8 @@ class GachaApp(QMainWindow):
 
             artwork.setPixmap(
                 pixmap.scaled(
-                    220,
-                    280,
+                    width,
+                    height,
                     Qt.AspectRatioMode.KeepAspectRatio,
                     Qt.TransformationMode.SmoothTransformation
                 )
@@ -2908,4 +3149,3 @@ if __name__ == "__main__":
     window.show()
 
     sys.exit(app.exec())
-
